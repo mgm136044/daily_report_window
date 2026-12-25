@@ -1311,6 +1311,19 @@ def test_the_release_pipeline_makes_signing_an_explicit_decision():
     assert "ALLOW_UNSIGNED_RELEASE" in body, "미서명을 의식적으로 고를 방법이 없다"
     assert "throw" in body, "아무것도 안 정해도 릴리스가 나간다"
 
+def test_a_release_waits_for_the_tests_as_well_as_the_bundle():
+    """`verify` runs beside `test` rather than after it, so it no longer
+    carries the tests' result with it. `release` has to name both: with
+    `needs: verify` alone, a tag whose tests fail would still publish."""
+    import re as _re
+    workflow = open(os.path.join(ROOT, ".github", "workflows", "build.yml"),
+                    encoding="utf-8").read()
+    release = workflow.split("\n  release:\n")[1]
+    needs = _re.search(r"^    needs: \[([^\]]*)\]", release, _re.M)
+    assert needs, "release 의 needs 가 목록이 아니다"
+    named = {name.strip() for name in needs.group(1).split(",")}
+    assert {"test", "verify"} <= named, f"릴리스가 기다리지 않는 작업이 있다: {named}"
+
 def test_the_dispatcher_does_not_shadow_a_date_argument():
     """`run_day` reads sys.argv directly and decides at import time whether to
     redirect its output, so the subcommand has to be removed first — otherwise

@@ -1,9 +1,11 @@
 name: build
 
-# Two jobs on purpose.
+# Three jobs on purpose.
 #
-# `verify` runs on every push and proves the bundle still builds and starts.
-# `release` runs only on a tag, and **refuses to publish an unsigned build**.
+# `test` and `verify` run side by side on every push: one runs the suite, the
+# other proves the bundle still builds and starts. `release` runs only on a
+# tag, only when both have passed, and **refuses to publish an unsigned
+# build**.
 #
 # That refusal is the point. An unsigned executable is not a neutral outcome:
 # SmartScreen shows "Windows protected your PC" and most people stop there, so
@@ -100,8 +102,13 @@ jobs:
               raise SystemExit("Linux 가 지원되는 것처럼 통과했습니다")
           PY
 
+  # Beside `test`, not after it.
+  #
+  # Neither needs anything from the other. Waiting only meant that the bundle
+  # started building once the slowest test runner had finished — including the
+  # minutes a macOS runner can spend in the queue. What must wait for both is
+  # publishing, and `release` says so.
   verify:
-    needs: test
     runs-on: windows-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -310,8 +317,10 @@ jobs:
             dist/*.exe
             dist/*.sha256
 
+  # Both, by name. `verify` no longer waits for `test`, so leaving `test` out
+  # here would publish a release whose tests had failed.
   release:
-    needs: verify
+    needs: [test, verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:

@@ -206,44 +206,6 @@ jobs:
           PYTHONPATH: ${{ runner.temp }}/site
         run: python -m PyInstaller daily-report.spec --noconfirm --clean
 
-      # Inno Setup is preinstalled on the windows runner images.
-      #
-      # Compressed while the steps below start the bundle and scan it. They
-      # only read `dist/daily-report`, and so does this. Nothing leaves the
-      # runner until all of them have passed: the uploads come after the wait.
-      - name: Build the installer
-        id: installer
-        background: true
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          # Preinstalled on the runner images under Program Files (x86);
-          # a winget install puts it in the user profile instead.
-          $candidates = @(
-            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-          )
-          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) {
-            $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
-          }
-          if (-not $iscc) { throw "Inno Setup 을 찾지 못했습니다" }
-          $version = $env:VERSION
-          & $iscc installer.iss /DSourceDir=dist\daily-report `
-                  /DAppVersion=$version /O"$PWD\dist"
-          if ($LASTEXITCODE -ne 0) { throw "설치기 빌드 실패" }
-          # The hash is written beside the installer: it is what makes an
-          # unsigned download verifiable, and what winget checks before it
-          # will install anything.
-          Get-ChildItem dist\*.exe | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
-            "$($_.Name)  $([math]::Round($_.Length/1MB,1)) MB"
-            "SHA256 $hash"
-            "$hash  $($_.Name)" | Out-File "$($_.FullName).sha256" -Encoding ascii
-          }
-
       # pwsh, not powershell — and this is the same defect the project itself
       # documents, arriving through the workflow file.
       #
@@ -256,6 +218,8 @@ jobs:
       # The Korean has to stay: the string being matched *is* the frozen
       # build's Korean output, which is exactly what this step exists to check.
       - name: Smoke test the frozen build
+        id: smoke
+        background: true
         shell: pwsh
         env:
           DAILY_REPORT_HOME: ${{ runner.temp }}\daily-report-data
@@ -289,6 +253,8 @@ jobs:
       # On a runner the account is "runneradmin", so this is mostly proving the
       # check works; it earns its keep when someone builds a release locally.
       - name: Scan the frozen build for build-machine identifiers
+        id: scan-binary
+        background: true
         run: python -X utf8 scripts/check_binary_no_pii.py dist/daily-report
 
       # A second scan, of the bundle's *text*, against the ordinary patterns.
@@ -309,6 +275,8 @@ jobs:
       # measured, twenty findings, none of them ours. A check that fails for
       # somebody else's file is one people learn to force past.
       - name: Scan the files this project put in the bundle
+        id: scan-text
+        background: true
         shell: pwsh
         run: |
           $bad = $false
@@ -319,6 +287,42 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $bad = $true }
           }
           if ($bad) { throw "번들에 실린 이 프로젝트의 파일에서 개인정보가 발견됐습니다" }
+
+      # Inno Setup is preinstalled on the windows runner images.
+      #
+      # Compressed while the three checks above are still reading the same
+      # files. Nothing leaves the runner until they have passed: the uploads
+      # come after the wait below.
+      - name: Build the installer
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Preinstalled on the runner images under Program Files (x86);
+          # a winget install puts it in the user profile instead.
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          }
+          if (-not $iscc) { throw "Inno Setup 을 찾지 못했습니다" }
+          $version = $env:VERSION
+          & $iscc installer.iss /DSourceDir=dist\daily-report `
+                  /DAppVersion=$version /O"$PWD\dist"
+          if ($LASTEXITCODE -ne 0) { throw "설치기 빌드 실패" }
+          # The hash is written beside the installer: it is what makes an
+          # unsigned download verifiable, and what winget checks before it
+          # will install anything.
+          Get-ChildItem dist\*.exe | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+            "$($_.Name)  $([math]::Round($_.Length/1MB,1)) MB"
+            "SHA256 $hash"
+            "$hash  $($_.Name)" | Out-File "$($_.FullName).sha256" -Encoding ascii
+          }
 
       # Deliberately NOT a scan of the compiled installer.
       #
@@ -345,8 +349,8 @@ jobs:
           }
           "설치기 [Files] 항목 $($sources.Count)개 — 전부 스캔된 SourceDir 에서 옵니다"
 
-      - name: Wait for the installer
-        wait: [installer]
+      - name: Wait for the checks on the bundle
+        wait: [smoke, scan-binary, scan-text]
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         id: upload-bundle

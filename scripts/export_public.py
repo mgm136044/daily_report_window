@@ -47,6 +47,7 @@ ALLOW = [
     "packaging/winget/*",
     "scripts/check_binary_no_pii.py",
     "scripts/check_workflow_powershell.py",
+    "scripts/warm_file_cache.py",
     ".github/workflows/*",
     "collect.py",
     "collect_codex.py",

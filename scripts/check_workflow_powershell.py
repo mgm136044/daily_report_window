@@ -33,15 +33,24 @@ import tempfile
 # syntax error everywhere it appears, so it is replaced by a literal.
 EXPRESSION = re.compile(r"\$\{\{[^}]*\}\}")
 
+# One PowerShell for every block. Starting it is most of the cost — over half a
+# second each on a hosted runner — and the parser itself takes milliseconds.
+# Every file gets a marker line whatever happens to it, so a block that was
+# never reached cannot be mistaken for one that passed.
+MARKER = "@@block "
 PARSE = (
-    "$errors = $null; $tokens = $null; "
-    "[System.Management.Automation.Language.Parser]::ParseFile("
-    "'{path}', [ref]$tokens, [ref]$errors) | Out-Null; "
-    "if ($errors -and $errors.Count -gt 0) {{ "
-    "  $errors | ForEach-Object {{ "
-    "    Write-Output \"L$($_.Extent.StartLineNumber): $($_.Message)\" }} }} "
-    "else {{ Write-Output 'OK' }}"
+    "Get-ChildItem -LiteralPath '{folder}' -Filter *.ps1 | Sort-Object Name | "
+    "ForEach-Object {{ "
+    "  $errors = $null; $tokens = $null; "
+    "  Write-Output ('" + MARKER + "' + $_.BaseName); "
+    "  [System.Management.Automation.Language.Parser]::ParseFile("
+    "    $_.FullName, [ref]$tokens, [ref]$errors) | Out-Null; "
+    "  if ($errors -and $errors.Count -gt 0) {{ "
+    "    $errors | ForEach-Object {{ "
+    "      Write-Output \"L$($_.Extent.StartLineNumber): $($_.Message)\" }} }} "
+    "  else {{ Write-Output 'OK' }} }}"
 )
+PARSE_TIMEOUT_SECONDS = 120
 
 
 def blocks(text: str):
@@ -70,53 +79,68 @@ def blocks(text: str):
         index += 1
 
 
+def is_ours(shell: str, script: str, text: str) -> bool:
+    """Whether a block is PowerShell that this check should parse."""
+    # bash on Linux runners; only the PowerShell ones are ours to parse
+    if shell not in ("pwsh", "powershell", ""):
+        return False
+    if shell == "" and "runs-on: windows" not in text:
+        return False
+    if not script.strip():
+        return False
+    # a default-shell block on a windows runner is pwsh, but a matrix job
+    # also runs on Linux — those are plain commands, not scripts
+    return shell != "" or bool(re.search(r"[\$\{\}]", script))
+
+
+def split_results(output: str) -> dict[str, str]:
+    """Block id -> what the parser said about it, from the marked output."""
+    results: dict[str, str] = {}
+    for section in output.split(MARKER)[1:]:
+        block_id, _, verdict = section.partition("\n")
+        results[block_id.strip()] = verdict.strip()
+    return results
+
+
+def parse_all(scripts: list[str]) -> list[str]:
+    """The parser's verdict on each script, in order. "OK" means it parses."""
+    with tempfile.TemporaryDirectory() as folder:
+        for index, script in enumerate(scripts):
+            cleaned = EXPRESSION.sub("PLACEHOLDER", script)
+            with open(os.path.join(folder, f"{index:04d}.ps1"), "wb") as handle:
+                handle.write(b"\xef\xbb\xbf" + cleaned.encode("utf-8"))
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive",
+             "-ExecutionPolicy", "Bypass", "-Command",
+             PARSE.format(folder=folder.replace("'", "''"))],
+            capture_output=True, timeout=PARSE_TIMEOUT_SECONDS)
+    results = split_results(result.stdout.decode("utf-8", errors="replace"))
+    return [results.get(f"{index:04d}", "") or "no verdict from the parser"
+            for index in range(len(scripts))]
+
+
 def main() -> int:
     path = sys.argv[1] if len(sys.argv) > 1 else ".github/workflows/build.yml"
     with open(path, encoding="utf-8") as handle:
         text = handle.read()
 
-    failures = 0
-    checked = 0
-    for name, shell, script in blocks(text):
-        # bash on Linux runners; only the PowerShell ones are ours to parse
-        if shell not in ("pwsh", "powershell", ""):
-            continue
-        if shell == "" and "runs-on: windows" not in text:
-            continue
-        if not script.strip():
-            continue
-        # a default-shell block on a windows runner is pwsh, but a matrix job
-        # also runs on Linux — those are plain commands, not scripts
-        if shell == "" and not re.search(r"[\$\{\}]", script):
-            continue
-
-        cleaned = EXPRESSION.sub("PLACEHOLDER", script)
-        handle = tempfile.NamedTemporaryFile("wb", suffix=".ps1", delete=False)
-        try:
-            handle.write(b"\xef\xbb\xbf" + cleaned.encode("utf-8"))
-            handle.close()
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive",
-                 "-ExecutionPolicy", "Bypass", "-Command",
-                 PARSE.format(path=handle.name.replace("'", "''"))],
-                capture_output=True, timeout=120)
-            output = result.stdout.decode("utf-8", errors="replace").strip()
-        finally:
-            os.unlink(handle.name)
-
-        checked += 1
-        if output == "OK":
-            print(f"  OK    {shell or 'default':<11} {name}")
-        else:
-            failures += 1
-            print(f"  FAIL  {shell or 'default':<11} {name}")
-            for line in output.splitlines():
-                print(f"          {line}")
-
-    if not checked:
+    ours = [(name, shell, script) for name, shell, script in blocks(text)
+            if is_ours(shell, script, text)]
+    if not ours:
         print("검사한 블록이 없습니다 — 추출이 깨졌을 수 있습니다", file=sys.stderr)
         return 2
-    print(f"\n{checked}개 블록 검사, 실패 {failures}개")
+
+    failures = 0
+    for (name, shell, _), output in zip(ours, parse_all([s for _, _, s in ours])):
+        if output == "OK":
+            print(f"  OK    {shell or 'default':<11} {name}")
+            continue
+        failures += 1
+        print(f"  FAIL  {shell or 'default':<11} {name}")
+        for line in output.splitlines():
+            print(f"          {line}")
+
+    print(f"\n{len(ours)}개 블록 검사, 실패 {failures}개")
     return 1 if failures else 0
 
 

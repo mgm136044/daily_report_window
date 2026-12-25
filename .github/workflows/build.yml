@@ -181,6 +181,19 @@ jobs:
           "version=$version" | Out-File $env:GITHUB_OUTPUT -Append
           Write-Host "버전: $version"
 
+      - name: Wait for PyInstaller
+        wait: [install, warm]
+
+      - name: Build
+        env:
+          PYTHONPATH: ${{ runner.temp }}/site
+        run: python -m PyInstaller daily-report.spec --noconfirm --clean
+
+      # Everything from here to the installer only reads, so the checks run side
+      # by side in the background while the installer is compressed. They start
+      # after the build because PowerShell's cold start competes with the
+      # installation above for the same disk.
+
       # This file's own PowerShell, parsed before anything depends on it. The
       # release job runs only on a tag, so a mistake in it can sit unnoticed
       # until the moment it matters most.
@@ -201,14 +214,6 @@ jobs:
             $errors | ForEach-Object { Write-Host "L$($_.Extent.StartLineNumber): $($_.Message)" }
             exit 1
           }
-
-      - name: Wait for PyInstaller
-        wait: [install, warm]
-
-      - name: Build
-        env:
-          PYTHONPATH: ${{ runner.temp }}/site
-        run: python -m PyInstaller daily-report.spec --noconfirm --clean
 
       # pwsh, not powershell — and this is the same defect the project itself
       # documents, arriving through the workflow file.

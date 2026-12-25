@@ -185,9 +185,13 @@ jobs:
       # release job runs only on a tag, so a mistake in it can sit unnoticed
       # until the moment it matters most.
       - name: Check this workflow's PowerShell parses
+        id: parse-workflow
+        background: true
         run: python -X utf8 scripts/check_workflow_powershell.py .github/workflows/build.yml
 
       - name: Check install.ps1 parses under Windows PowerShell
+        id: parse-install
+        background: true
         shell: powershell
         run: |
           $errors = $null; $tokens = $null
@@ -349,8 +353,8 @@ jobs:
           }
           "설치기 [Files] 항목 $($sources.Count)개 — 전부 스캔된 SourceDir 에서 옵니다"
 
-      - name: Wait for the checks on the bundle
-        wait: [smoke, scan-binary, scan-text]
+      - name: Wait for the checks
+        wait: [parse-workflow, parse-install, smoke, scan-binary, scan-text]
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         id: upload-bundle

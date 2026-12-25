@@ -1,9 +1,11 @@
 name: build
 
-# Two jobs on purpose.
+# Three jobs on purpose.
 #
-# `verify` runs on every push and proves the bundle still builds and starts.
-# `release` runs only on a tag, and **refuses to publish an unsigned build**.
+# `test` and `verify` run side by side on every push: one runs the suite, the
+# other proves the bundle still builds and starts. `release` runs only on a
+# tag, only when both have passed, and **refuses to publish an unsigned
+# build**.
 #
 # That refusal is the point. An unsigned executable is not a neutral outcome:
 # SmartScreen shows "Windows protected your PC" and most people stop there, so
@@ -34,6 +36,7 @@ env:
   # other people install.
   PYTEST_VERSION: "9.0.2"
   PYINSTALLER_VERSION: "6.19.0"
+  PYTEST_XDIST_VERSION: "3.8.0"
 
 jobs:
   # The macOS entry is the point of this matrix, not a bonus.
@@ -70,21 +73,38 @@ jobs:
       # not ours to absorb.
       #
       # Comments carry the human-readable version. Dependabot updates both.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: ${{ matrix.python }}
 
       # The tool itself needs nothing but the standard library, which is the
-      # whole point of it — pytest is the one thing the *tests* need, and it is
-      # installed through `python -m pip` rather than `pip` so it lands in the
-      # same interpreter that `python -m pytest` will use. On the macOS runner
-      # those are not always the same executable.
+      # whole point of it — pytest is the one thing the *tests* need (xdist is
+      # pytest running on every core), and it is installed through
+      # `python -m pip` rather than `pip` so it belongs to the same interpreter
+      # that `python -m pytest` will use. On the macOS runner those are not
+      # always the same executable.
+      #
+      # In the background because nothing in it needs the checkout. Into
+      # runner.temp because on Windows that is the fast disk; installing into
+      # Python's own folder takes about twice as long.
       - name: Install the test runner
-        run: python -m pip install --upgrade pip "pytest==${{ env.PYTEST_VERSION }}"
+        id: install
+        background: true
+        env:
+          PIP_TARGET: ${{ runner.temp }}/site
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: python -m pip install --disable-pip-version-check --no-compile "pytest==${{ env.PYTEST_VERSION }}" "pytest-xdist==${{ env.PYTEST_XDIST_VERSION }}"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Wait for the test runner
+        wait: [install]
 
       - name: Run the test suite
-        run: python -X utf8 -m pytest tests/ -q
+        env:
+          PYTHONPATH: ${{ runner.temp }}/site
+        run: python -X utf8 -m pytest tests/ -q -n auto
 
       - name: Linux must refuse to start rather than half-run
         if: runner.os == 'Linux'
@@ -100,17 +120,40 @@ jobs:
               raise SystemExit("Linux 가 지원되는 것처럼 통과했습니다")
           PY
 
+  # Beside `test`, not after it.
+  #
+  # Neither needs anything from the other. Waiting only meant that the bundle
+  # started building once the slowest test runner had finished — including the
+  # minutes a macOS runner can spend in the queue. What must wait for both is
+  # publishing, and `release` says so.
   verify:
-    needs: test
     runs-on: windows-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: "3.12"
+
+      # In the background because nothing in it needs the checkout. Into
+      # runner.temp because that is the fast disk; installing into Python's own
+      # folder takes about twice as long.
+      - name: Install PyInstaller
+        id: install
+        background: true
+        env:
+          PIP_TARGET: ${{ runner.temp }}/site
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: python -m pip install --disable-pip-version-check --no-compile "pyinstaller==${{ env.PYINSTALLER_VERSION }}"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      # PyInstaller reads these one at a time from a cold disk. See the script.
+      - name: Read Python's own files ahead of the build
+        id: warm
+        background: true
+        run: python scripts/warm_file_cache.py "$env:pythonLocation/tcl" "$env:pythonLocation/DLLs"
 
       # One version for the installer filename, the Inno metadata and the
       # release, taken from the tag when there is one. A build that is not a
@@ -155,10 +198,51 @@ jobs:
             exit 1
           }
 
+      - name: Wait for PyInstaller
+        wait: [install, warm]
+
       - name: Build
+        env:
+          PYTHONPATH: ${{ runner.temp }}/site
+        run: python -m PyInstaller daily-report.spec --noconfirm --clean
+
+      # Inno Setup is preinstalled on the windows runner images.
+      #
+      # Compressed while the steps below start the bundle and scan it. They
+      # only read `dist/daily-report`, and so does this. Nothing leaves the
+      # runner until all of them have passed: the uploads come after the wait.
+      - name: Build the installer
+        id: installer
+        background: true
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          python -m pip install --upgrade pip "pyinstaller==${{ env.PYINSTALLER_VERSION }}"
-          python -m PyInstaller daily-report.spec --noconfirm --clean
+          # Preinstalled on the runner images under Program Files (x86);
+          # a winget install puts it in the user profile instead.
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          }
+          if (-not $iscc) { throw "Inno Setup 을 찾지 못했습니다" }
+          $version = $env:VERSION
+          & $iscc installer.iss /DSourceDir=dist\daily-report `
+                  /DAppVersion=$version /O"$PWD\dist"
+          if ($LASTEXITCODE -ne 0) { throw "설치기 빌드 실패" }
+          # The hash is written beside the installer: it is what makes an
+          # unsigned download verifiable, and what winget checks before it
+          # will install anything.
+          Get-ChildItem dist\*.exe | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+            "$($_.Name)  $([math]::Round($_.Length/1MB,1)) MB"
+            "SHA256 $hash"
+            "$hash  $($_.Name)" | Out-File "$($_.FullName).sha256" -Encoding ascii
+          }
 
       # pwsh, not powershell — and this is the same defect the project itself
       # documents, arriving through the workflow file.
@@ -236,38 +320,6 @@ jobs:
           }
           if ($bad) { throw "번들에 실린 이 프로젝트의 파일에서 개인정보가 발견됐습니다" }
 
-      # Inno Setup is preinstalled on the windows runner images.
-      - name: Build the installer
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          # Preinstalled on the runner images under Program Files (x86);
-          # a winget install puts it in the user profile instead.
-          $candidates = @(
-            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-          )
-          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) {
-            $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
-          }
-          if (-not $iscc) { throw "Inno Setup 을 찾지 못했습니다" }
-          $version = $env:VERSION
-          & $iscc installer.iss /DSourceDir=dist\daily-report `
-                  /DAppVersion=$version /O"$PWD\dist"
-          if ($LASTEXITCODE -ne 0) { throw "설치기 빌드 실패" }
-          # The hash is written beside the installer: it is what makes an
-          # unsigned download verifiable, and what winget checks before it
-          # will install anything.
-          Get-ChildItem dist\*.exe | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
-            "$($_.Name)  $([math]::Round($_.Length/1MB,1)) MB"
-            "SHA256 $hash"
-            "$hash  $($_.Name)" | Out-File "$($_.FullName).sha256" -Encoding ascii
-          }
-
       # Deliberately NOT a scan of the compiled installer.
       #
       # That step existed and was incapable of failing: the Inno payload is a
@@ -293,7 +345,12 @@ jobs:
           }
           "설치기 [Files] 항목 $($sources.Count)개 — 전부 스캔된 SourceDir 에서 옵니다"
 
+      - name: Wait for the installer
+        wait: [installer]
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        id: upload-bundle
+        background: true
         with:
           name: daily-report-unsigned
           path: |
@@ -311,7 +368,7 @@ jobs:
             dist/*.sha256
 
   release:
-    needs: verify
+    needs: [test, verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:

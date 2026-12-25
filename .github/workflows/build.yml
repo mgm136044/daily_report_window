@@ -138,8 +138,15 @@ jobs:
       # In the background because nothing in it needs the checkout. Into
       # runner.temp because that is the fast disk; installing into Python's own
       # folder takes about twice as long.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        id: tools
+        with:
+          path: ${{ runner.temp }}/site
+          key: pyinstaller-${{ env.PYINSTALLER_VERSION }}-py3.12-${{ runner.os }}
+
       - name: Install PyInstaller
         id: install
+        if: steps.tools.outputs.cache-hit != 'true'
         background: true
         env:
           PIP_TARGET: ${{ runner.temp }}/site

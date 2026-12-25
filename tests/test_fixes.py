@@ -1957,7 +1957,7 @@ def test_the_build_pipeline_is_pinned():
     for action in uses:
         assert _re.search(r"@[0-9a-f]{40}$", action), f"SHA 로 고정되지 않았다: {action}"
 
-    for name in ("PYTEST_VERSION", "PYINSTALLER_VERSION"):
+    for name in ("PYTEST_VERSION", "PYTEST_XDIST_VERSION", "PYINSTALLER_VERSION"):
         assert _re.search(rf'{name}: "[\d.]+"', workflow), f"{name} 이 고정되지 않았다"
     assert "pip pytest" not in workflow and "pip pyinstaller" not in workflow, \
         "여전히 최신 버전을 그때그때 받는다"
